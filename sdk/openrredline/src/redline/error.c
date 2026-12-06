@@ -14,7 +14,7 @@ struct rl_label {
 };
 
 static DWORD rl_error_slot;
-static char extension_list[] = "";
+static char extension_list[] = " Display1 ";
 
 static const struct rl_label messages[] = {
     { VL_SUCCESS, "Operation completed successfully" },
@@ -306,6 +306,5 @@ VL_GetExtensionFunction(char *name)
 {
     if (!name || !*name)
         return NULL;
-    /* No hardware-specific extensions are advertised by the software context. */
-    return NULL;
+    return openrredline_display_extension(name);
 }

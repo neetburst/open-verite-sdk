@@ -12,7 +12,7 @@ REGISTER = ROOT / "SHA256SUMS"
 DIRECTORIES = ("assets", "compatibility", "evidence", "LICENSES", "measurements",
                "references", "reports", "sdk", "tools")
 ROOT_FILES = (".gitattributes", ".gitignore", "PROVENANCE.md", "README.md")
-SUFFIXES = {".c", ".csv", ".def", ".h", ".md", ".pdf", ".ps1", ".py", ".s", ".sh", ".svg", ".txt"}
+SUFFIXES = {".asm", ".c", ".csv", ".def", ".h", ".md", ".pdf", ".ps1", ".py", ".s", ".sh", ".svg", ".txt"}
 
 
 def distributable_files():

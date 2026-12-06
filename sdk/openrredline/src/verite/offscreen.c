@@ -2,12 +2,16 @@
 #include <limits.h>
 
 #include "../commands.h"
+#include "board.h"
 #include "error.h"
 #include "fifo.h"
+
+#define RR_VRAM_FIRST 0x40000UL
 
 struct rr_draw_state {
     v_buffer_group destination, texture, depth;
     unsigned destination_index, texture_index, depth_index;
+    unsigned texture_view_width;
     unsigned format[2], stride[3];
     unsigned clamp, src_func;
     unsigned depth_mode, depth_write, depth_value;
@@ -16,17 +20,18 @@ struct rr_draw_state {
 };
 
 struct _v_verite {
+    struct rr_board *board;
     v_buffer_group groups;
     v_cmdbuffer buffers;
     v_memory memory;
     struct rr_draw_state draw;
     v_cmdbuffer pending_head, pending_tail;
     unsigned active_callbacks;
+    unsigned released_views;
     HWND window;
     v_u32 display_type;
     v_u32 user_private;
     v_u32 sync_command;
-    v_foreignAddress next_address;
     LONG window_style;
     RECT window_rect;
     DEVMODEA previous_mode;
@@ -56,6 +61,7 @@ struct _v_buffer_group {
     v_u32 texture_palette[16];
     v_buffer_group backing;
     unsigned first_plane, views;
+    int released;
     v_foreignAddress board_base;
     struct rr_plane_access access[3];
 };
@@ -66,6 +72,8 @@ struct _v_cmdbuffer {
     unsigned count, capacity, used;
     unsigned dma_capacity, dma_used;
     struct rr_command *commands;
+    v_u32 *command_words;
+    unsigned raw_used;
     v_cmdbuffer pending_next;
     v_error completion;
     v_cmdbuffer_callback callback;
@@ -74,6 +82,8 @@ struct _v_cmdbuffer {
 
 static v_error finish_submissions(v_handle handle);
 static void stop_stereo(v_handle handle);
+static int is_color_plane(v_buffer_group group, v_u32 index);
+static void collect_released_views(v_handle handle);
 
 static int
 indexed_texture(unsigned format)
@@ -126,6 +136,7 @@ v_error __cdecl
 V_CreateVerite(v_u32 board, HWND window, v_handle *handle, char *microcode)
 {
     unsigned i;
+    v_error status;
     if (!handle)
         return report_error(NULL, V_R_CreateVerite, V_PARAM_ERROR);
     *handle = NULL;
@@ -136,9 +147,14 @@ V_CreateVerite(v_u32 board, HWND window, v_handle *handle, char *microcode)
     *handle = allocate(sizeof(**handle));
     if (!*handle)
         return report_error(NULL, V_R_CreateVerite, V_ALLOC_FAILED);
+    status = rr_board_open(&(*handle)->board);
+    if (status != V_SUCCESS) {
+        release(*handle);
+        *handle = NULL;
+        return report_error(NULL, V_R_CreateVerite, status);
+    }
     (*handle)->window = window;
     (*handle)->display_type = V_WINDOWED_APP;
-    (*handle)->next_address = 0x1000;
     (*handle)->sync_command = RR_FIFO_SYNC;
     ov_color_state_reset(&(*handle)->draw.color);
     for (i = 0; i < 256; ++i)
@@ -155,7 +171,8 @@ V_EnumVeriteBoards(HWND window, v_u32 board, v_verite_info *info)
     if (!info)
         return report_error(NULL, V_R_EnumVeriteBoards, V_PARAM_ERROR);
     *info = software;
-    return board ? report_error(NULL, V_R_EnumVeriteBoards, V_CANNOT_GET_BOARDINFO) : V_SUCCESS;
+    return board || !rr_board_enum(info)
+        ? report_error(NULL, V_R_EnumVeriteBoards, V_CANNOT_GET_BOARDINFO) : V_SUCCESS;
 }
 
 v_u32 __cdecl
@@ -450,10 +467,16 @@ V_DestroyVerite(v_handle handle)
     }
     while (handle->buffers)
         V_DestroyCmdBuffer(handle->buffers);
-    while (handle->groups)
-        V_DestroyBufferGroup(handle, handle->groups);
+    while (handle->groups) {
+        v_buffer_group group = handle->groups;
+
+        while (group->views)
+            group = group->next;
+        V_DestroyBufferGroup(handle, group);
+    }
     while (handle->memory)
         V_FreeMemoryObject(handle, handle->memory);
+    rr_board_close(handle->board);
     release(handle);
     return V_SUCCESS;
 }
@@ -587,6 +610,12 @@ V_CreateCmdBuffer(v_handle handle, int dma_entries, int command_bytes)
         release(buffer);
         return NULL;
     }
+    buffer->command_words = allocate(capacity * sizeof(*buffer->command_words));
+    if (!buffer->command_words) {
+        release(buffer->commands);
+        release(buffer);
+        return NULL;
+    }
 
     buffer->owner = handle;
     buffer->capacity = capacity;
@@ -610,6 +639,7 @@ V_DestroyCmdBuffer(v_cmdbuffer buffer)
         continue;
     *link = buffer->next;
     V_ResetCmdBuffer(buffer);
+    release(buffer->command_words);
     release(buffer->commands);
     release(buffer);
     return V_SUCCESS;
@@ -625,15 +655,17 @@ V_ResetCmdBuffer(v_cmdbuffer buffer)
     for (i = 0; i < buffer->count; ++i) {
         if (buffer->commands[i].kind == RR_UPLOAD)
             release((void *) buffer->commands[i].value.upload.data);
-        else if (buffer->commands[i].kind == RR_FIFO_SEGMENT)
+        else if (buffer->commands[i].kind == RR_FIFO_SEGMENT && buffer->commands[i].value.fifo.owned)
             release(buffer->commands[i].value.fifo.words);
         else if (buffer->commands[i].kind == RR_DRAW_HOST)
             release((void *) buffer->commands[i].value.host.data);
     }
     buffer->count = 0;
     buffer->used = 0;
+    buffer->raw_used = 0;
     buffer->dma_used = 0;
     buffer->completion = V_SUCCESS;
+    collect_released_views(buffer->owner);
 }
 
 void __cdecl
@@ -665,10 +697,42 @@ V_GetCmdBufferFreeSpace(v_cmdbuffer buffer, v_u32 *entries, v_u32 *dma_entries)
     return V_SUCCESS;
 }
 
+/* Root allocations are linked in address order. Views do not own VRAM. */
+static v_u32
+video_memory_gap(v_handle handle, v_u32 requested, v_foreignAddress *base, v_u32 *free_bytes)
+{
+    v_buffer_group group;
+    v_foreignAddress cursor = RR_VRAM_FIRST;
+    v_u32 largest = 0, available = 0;
+
+    *base = 0;
+    for (group = handle->groups; ; group = group->next) {
+        v_foreignAddress next;
+        v_u32 gap;
+
+        if (group && (group->backing || !group->board_base))
+            continue;
+        next = group ? group->board_base : rr_board_vram_end(handle->board);
+        gap = next - cursor;
+        if (gap > largest)
+            largest = gap;
+        if (requested && !*base && gap >= requested)
+            *base = cursor;
+        available += gap;
+        if (!group)
+            break;
+        cursor = (next + surface_row_bytes(group->format, group->width) * group->height * group->count
+                  + 15u) & ~15UL;
+    }
+    if (free_bytes)
+        *free_bytes = available;
+    return largest;
+}
+
 static v_error
 create_group(v_handle handle, v_buffer_group *group, v_u32 *memory_bytes,
              v_u32 mask, v_u32 count, v_u32 format, v_u32 width, v_u32 height,
-             v_buffer_group backing, unsigned first_plane)
+             v_buffer_group backing, unsigned first_plane, unsigned offset)
 {
     v_buffer_group created;
     v_u32 size;
@@ -676,6 +740,8 @@ create_group(v_handle handle, v_buffer_group *group, v_u32 *memory_bytes,
     unsigned colors = (mask & V_SURFACE_PRIMARY) ? 2 : 1;
     unsigned row_bytes;
     v_u32 native_size;
+    v_foreignAddress base = 0;
+    int measure_only = !backing && offset == UINT_MAX;
 
     if (!group)
         return V_PARAM_ERROR;
@@ -692,28 +758,43 @@ create_group(v_handle handle, v_buffer_group *group, v_u32 *memory_bytes,
         || (ov_color_bytes((unsigned) format) != 2 && (mask & V_SURFACE_Z_BUFFER))
         || ((format == V_PIXFMT_8A || format == V_PIXFMT_332) && (mask & V_SURFACE_PRIMARY)))
         return V_BAD_PIXFMT;
+    if (handle->board && !measure_only && ov_color_bytes((unsigned) format) != 2)
+        return V_BAD_PIXFMT;
 
     size = width * height * count;
     native_size = row_bytes * height * count;
-    if (!backing && native_size > ULONG_MAX - handle->next_address - 15)
-        return V_ALLOC_FAILED;
+    if (!backing && !measure_only) {
+        video_memory_gap(handle, native_size, &base, NULL);
+        if (!base)
+            return V_ALLOC_FAILED;
+    }
     created = allocate(sizeof(*created));
     if (!created)
         return V_ALLOC_FAILED;
     if (backing) {
-        created->pixels = backing->pixels + first_plane * width * height;
-        created->board_base = backing->board_base + first_plane * row_bytes * height;
+        unsigned backing_pixels = backing->width * backing->height;
+        unsigned pixel_bytes = ov_color_bytes(backing->format);
+
+        created->pixels = backing->pixels + first_plane * backing_pixels;
+        if (offset)
+            created->pixels += offset / pixel_bytes;
+        created->board_base = backing->board_base + first_plane * backing->height
+            * surface_row_bytes(backing->format, backing->width) + offset;
         created->backing = backing;
         created->first_plane = first_plane;
         ++backing->views;
-    } else {
+    } else if (!measure_only) {
         created->pixels = allocate(size * sizeof(*created->pixels));
         if (!created->pixels) {
             release(created);
             return V_ALLOC_FAILED;
         }
-        created->board_base = handle->next_address;
-        handle->next_address = (handle->next_address + native_size + 15) & ~15UL;
+        created->board_base = base;
+        if (handle->board && !rr_board_write(handle->board, base, created->pixels, (native_size + 1u) & ~1u)) {
+            release(created->pixels);
+            release(created);
+            return V_ALLOC_FAILED;
+        }
     }
     created->width = (unsigned) width;
     created->height = (unsigned) height;
@@ -734,8 +815,13 @@ create_group(v_handle handle, v_buffer_group *group, v_u32 *memory_bytes,
     created->surface.buffer_group = created;
 
     created->owner = handle;
-    created->next = handle->groups;
-    handle->groups = created;
+    {
+        v_buffer_group *position = &handle->groups;
+        while (*position && (*position)->board_base < created->board_base)
+            position = &(*position)->next;
+        created->next = *position;
+        *position = created;
+    }
     *group = created;
     if (memory_bytes)
         *memory_bytes = created->surface.memsize;
@@ -747,7 +833,7 @@ V_CreateBufferGroup(v_handle handle, v_buffer_group *group, v_u32 *memory_bytes,
                     v_u32 mask, v_u32 count, v_u32 format, v_u32 width, v_u32 height)
 {
     return report_error(handle, V_R_CreateBufferGroup,
-                        create_group(handle, group, memory_bytes, mask, count, format, width, height, NULL, 0));
+                        create_group(handle, group, memory_bytes, mask, count, format, width, height, NULL, 0, 0));
 }
 
 v_error __cdecl
@@ -763,16 +849,109 @@ V_PointBufferGroup(v_handle handle, v_buffer_group *group, v_u32 *memory_bytes,
     *group = NULL;
     if (memory_bytes)
         *memory_bytes = 0;
+    /* A zero address requests a layout descriptor without a VRAM binding. */
+    if (!address)
+        return report_error(handle, V_R_PointBufferGroup,
+                            create_group(handle, group, memory_bytes, mask, count, format, width, height,
+                                         NULL, 0, UINT_MAX));
     source = openrredline_resolve_address(handle, address, &index, &offset);
-    if (!source || offset || format != source->format || width != source->width || height != source->height)
+    if (!source || !width || width > OV_RASTER_PIXEL_LIMIT || !height || height > OV_RASTER_PIXEL_LIMIT)
         return report_error(handle, V_R_PointBufferGroup, V_PARAM_ERROR);
     first = source->slots[index];
+    if (offset || format != source->format || width != source->width || height != source->height) {
+        unsigned bytes = ov_color_bytes(source->format);
+        unsigned plane_bytes = (unsigned) V_GetBufferLinebytes(source, index) * source->height;
+
+        if (mask || count != 1 || !is_color_plane(source, index) || !bytes
+            || ov_color_bytes((unsigned) format) != bytes || offset % bytes
+            || width * height * bytes > plane_bytes - offset)
+            return report_error(handle, V_R_PointBufferGroup, V_PARAM_ERROR);
+        return report_error(handle, V_R_PointBufferGroup,
+                            create_group(handle, group, memory_bytes, mask, count, format, width, height,
+                                         source, first, offset));
+    }
     if (!count || count > source->count - first)
         return report_error(handle, V_R_PointBufferGroup, V_INVALID_BUFFER);
     if (((first + count == source->count) && source->has_depth) != ((mask & V_SURFACE_Z_BUFFER) != 0))
         return report_error(handle, V_R_PointBufferGroup, V_PARAM_ERROR);
     return report_error(handle, V_R_PointBufferGroup,
-                        create_group(handle, group, memory_bytes, mask, count, format, width, height, source, first));
+                        create_group(handle, group, memory_bytes, mask, count, format, width, height, source, first, 0));
+}
+
+struct rr_display_mode {
+    v_u32 width, height, depth, refresh;
+};
+
+typedef v_u32 (__cdecl *rr_display_mode_callback)(struct rr_display_mode *, void *);
+
+static v_error __cdecl
+available_video_memory(v_handle handle, v_u32 *total, v_u32 *free_bytes)
+{
+    v_foreignAddress unused;
+
+    if (!handle || !total || !free_bytes)
+        return V_PARAM_ERROR;
+    *total = rr_board_vram_end(handle->board);
+    video_memory_gap(handle, 0, &unused, free_bytes);
+    return V_SUCCESS;
+}
+
+static v_error __cdecl
+largest_video_buffer(v_handle handle, v_buffer_group *group, v_u32 *bytes, v_u32 width)
+{
+    v_foreignAddress unused;
+    v_u32 rows;
+
+    if (!handle || !group || !bytes || !width || width > OV_RASTER_PIXEL_LIMIT)
+        return V_PARAM_ERROR;
+    *group = NULL;
+    *bytes = 0;
+    rows = video_memory_gap(handle, 0, &unused, NULL) / (width * 2u);
+    if (!rows)
+        return V_ALLOC_FAILED;
+    if (rows > OV_RASTER_PIXEL_LIMIT)
+        rows = OV_RASTER_PIXEL_LIMIT;
+    return create_group(handle, group, bytes, 0, 1, V_PIXFMT_565, width, rows, NULL, 0, 0);
+}
+
+static v_error __cdecl
+enum_display_modes(v_handle handle, rr_display_mode_callback callback,
+                   const struct rr_display_mode *filter, void *data)
+{
+    DWORD index;
+    DEVMODEA display = { 0 };
+
+    if (!handle || !callback)
+        return V_PARAM_ERROR;
+    display.dmSize = (WORD) FIELD_OFFSET(DEVMODEA, dmICMMethod);
+    for (index = 0; EnumDisplaySettingsA(NULL, index, &display); ++index) {
+        struct rr_display_mode mode;
+
+        mode.width = display.dmPelsWidth;
+        mode.height = display.dmPelsHeight;
+        mode.depth = display.dmBitsPerPel;
+        mode.refresh = display.dmDisplayFrequency;
+        if (filter && ((filter->width && filter->width != mode.width)
+            || (filter->height && filter->height != mode.height)
+            || (filter->depth && filter->depth != mode.depth)
+            || (filter->refresh && filter->refresh != mode.refresh)))
+            continue;
+        if (callback(&mode, data))
+            break;
+    }
+    return V_SUCCESS;
+}
+
+void *__cdecl
+openrredline_display_extension(const char *name)
+{
+    if (lstrcmpA(name, "V_GetAvailableVidMem") == 0)
+        return (void *) available_video_memory;
+    if (lstrcmpA(name, "V_GetLargestBuffer") == 0)
+        return (void *) largest_video_buffer;
+    if (lstrcmpA(name, "V_EnumDisplayModes") == 0)
+        return (void *) enum_display_modes;
+    return NULL;
 }
 
 v_surface *__cdecl
@@ -781,35 +960,33 @@ openrredline_surface(v_buffer_group group)
     return &group->surface;
 }
 
-v_error __cdecl
-V_DestroyBufferGroup(v_handle handle, v_buffer_group group)
+static int
+group_in_flight(v_handle handle, v_buffer_group group)
 {
-    v_buffer_group *link;
     v_cmdbuffer buffer;
+    int bound = handle->draw.destination == group || handle->draw.texture == group || handle->draw.depth == group;
 
-    if (!handle || !group || group->owner != handle)
-        return report_error(handle, V_R_DestroyBufferGroup, V_PARAM_ERROR);
-    if (handle->active_callbacks || group->views)
-        return report_error(handle, V_R_DestroyBufferGroup, V_CMDBUFFER_INUSE);
-    {
-        v_buffer_group backing = group->backing ? group->backing : group;
-        unsigned i;
-        for (i = 0; i < backing->count; ++i)
-            if (backing->access[i].borrower == group)
-                return report_error(handle, V_R_DestroyBufferGroup, V_CMDBUFFER_INUSE);
-    }
-    if (handle->pending_head && (handle->draw.destination == group || handle->draw.texture == group
-                                 || handle->draw.depth == group))
-        return report_error(handle, V_R_DestroyBufferGroup, V_CMDBUFFER_INUSE);
+    if (handle->pending_head && bound)
+        return 1;
     for (buffer = handle->buffers; buffer; buffer = buffer->next) {
         unsigned i;
+        if (group->backing && bound && buffer->count)
+            return 1;
         for (i = 0; i < buffer->count; ++i) {
             if (buffer->commands[i].group == group)
-                return report_error(handle, V_R_DestroyBufferGroup, V_CMDBUFFER_INUSE);
+                return 1;
             if (buffer->commands[i].kind == RR_STEREO_BASE && buffer->commands[i].value.stereo.odd_group == group)
-                return report_error(handle, V_R_DestroyBufferGroup, V_CMDBUFFER_INUSE);
+                return 1;
         }
     }
+    return 0;
+}
+
+static void
+destroy_group(v_handle handle, v_buffer_group group)
+{
+    v_buffer_group *link;
+
     for (link = &handle->groups; *link != group; link = &(*link)->next)
         continue;
     *link = group->next;
@@ -825,9 +1002,51 @@ V_DestroyBufferGroup(v_handle handle, v_buffer_group group)
         stop_stereo(handle);
     if (group->backing)
         --group->backing->views;
-    else
+    else if (group->pixels)
         release(group->pixels);
+    if (group->released)
+        --handle->released_views;
     release(group);
+}
+
+static void
+collect_released_views(v_handle handle)
+{
+    v_buffer_group group, next;
+
+    if (handle->active_callbacks || !handle->released_views)
+        return;
+    for (group = handle->groups; group; group = next) {
+        next = group->next;
+        if (group->released && !group_in_flight(handle, group))
+            destroy_group(handle, group);
+    }
+}
+
+v_error __cdecl
+V_DestroyBufferGroup(v_handle handle, v_buffer_group group)
+{
+    v_buffer_group backing;
+    unsigned i;
+
+    if (!handle || !group || group->owner != handle)
+        return report_error(handle, V_R_DestroyBufferGroup, V_PARAM_ERROR);
+    if (group->views)
+        return report_error(handle, V_R_DestroyBufferGroup, V_CMDBUFFER_INUSE);
+    backing = group->backing ? group->backing : group;
+    for (i = 0; i < backing->count; ++i)
+        if (backing->access[i].borrower == group)
+            return report_error(handle, V_R_DestroyBufferGroup, V_CMDBUFFER_INUSE);
+    if (handle->active_callbacks || group_in_flight(handle, group)) {
+        if (!group->backing)
+            return report_error(handle, V_R_DestroyBufferGroup, V_CMDBUFFER_INUSE);
+        if (!group->released) {
+            group->released = 1;
+            ++handle->released_views;
+        }
+    } else {
+        destroy_group(handle, group);
+    }
     return V_SUCCESS;
 }
 
@@ -879,7 +1098,7 @@ V_GetBufferStride(v_buffer_group group, v_u32 index)
 v_foreignAddress __cdecl
 V_GetBufferAddress(v_buffer_group group, v_u32 index)
 {
-    return group && index < group->count
+    return group && group->board_base && index < group->count
            ? group->board_base + group->slots[index] * group->height * V_GetBufferLinebytes(group, index)
            : 0;
 }
@@ -891,7 +1110,7 @@ openrredline_resolve_address(v_handle handle, v_foreignAddress address, unsigned
 
     for (group = handle ? handle->groups : NULL; group; group = group->next) {
         unsigned i, plane_bytes;
-        if (group->backing)
+        if (group->backing || !group->board_base)
             continue;
         plane_bytes = group->height * V_GetBufferLinebytes(group, 0);
         for (i = 0; i < group->count; ++i) {
@@ -908,10 +1127,65 @@ openrredline_resolve_address(v_handle handle, v_foreignAddress address, unsigned
     return NULL;
 }
 
+v_buffer_group __cdecl
+openrredline_resolve_texture(v_handle handle, v_foreignAddress address, unsigned *index)
+{
+    v_buffer_group group, allocation;
+    unsigned offset;
+
+    if (!address)
+        return NULL;
+    allocation = openrredline_resolve_address(handle, address, index, &offset);
+    if (allocation && !offset)
+        return allocation;
+    for (group = handle ? handle->groups : NULL; group; group = group->next) {
+        unsigned i;
+
+        if (!group->backing || group->released)
+            continue;
+        for (i = 0; i < group->count; ++i) {
+            if (V_GetBufferAddress(group, i) == address) {
+                *index = i;
+                return group;
+            }
+        }
+    }
+    return NULL;
+}
+
 static unsigned short *
 plane_pixels(v_buffer_group group, unsigned index)
 {
     return group->pixels + group->slots[index] * group->width * group->height;
+}
+
+static int
+transfer_plane(v_buffer_group group, unsigned index, int write)
+{
+    struct rr_board *board = group->owner->board;
+    v_foreignAddress address;
+    unsigned bytes;
+    unsigned short *pixels;
+
+    if (!board)
+        return 1;
+    if (!group->pixels || ov_color_bytes(group->format) != 2)
+        return 0;
+    address = V_GetBufferAddress(group, index);
+    bytes = V_GetBufferLinebytes(group, index) * group->height;
+    pixels = plane_pixels(group, index);
+    return write ? rr_board_write(board, address, pixels, bytes) : rr_board_read(board, address, pixels, bytes);
+}
+
+static int
+planes_overlap(v_buffer_group first, unsigned first_index, v_buffer_group second, unsigned second_index)
+{
+    v_foreignAddress a = V_GetBufferAddress(first, first_index);
+    v_foreignAddress b = V_GetBufferAddress(second, second_index);
+    v_u32 a_bytes = V_GetBufferLinebytes(first, first_index) * first->height;
+    v_u32 b_bytes = V_GetBufferLinebytes(second, second_index) * second->height;
+
+    return a < b + b_bytes && b < a + a_bytes;
 }
 
 static struct rr_plane_access *
@@ -1011,13 +1285,13 @@ V_SwapBuffers(v_buffer_group group, v_u32 first, v_u32 second)
 static int
 has_color(v_buffer_group group)
 {
-    return group && group->count > group->has_depth;
+    return group && group->pixels && group->count > group->has_depth;
 }
 
 static int
 is_color_plane(v_buffer_group group, v_u32 index)
 {
-    return group && index < group->count - group->has_depth;
+    return has_color(group) && index < group->count - group->has_depth;
 }
 
 void *__cdecl
@@ -1027,10 +1301,10 @@ V_LockBuffer(v_handle handle, v_buffer_group group, v_u32 index)
     unsigned short *pixels;
     unsigned row, pitch;
 
-    if (!handle || !group || group->owner != handle || index >= group->count)
+    if (!handle || !group || !group->pixels || group->owner != handle || index >= group->count)
         return NULL;
     access = plane_access(group, (unsigned) index);
-    if (access->borrower || finish_submissions(handle) != V_SUCCESS)
+    if (access->borrower || finish_submissions(handle) != V_SUCCESS || !transfer_plane(group, (unsigned) index, 0))
         return NULL;
     pixels = plane_pixels(group, (unsigned) index);
     if (ov_color_bytes(group->format) != 2) {
@@ -1079,7 +1353,8 @@ V_UnlockBuffer(v_handle handle, v_buffer_group group, v_u32 index)
     }
     access->borrower = NULL;
     access->host_pixels = NULL;
-    return V_SUCCESS;
+    return transfer_plane(group, (unsigned) index, 1) ? V_SUCCESS
+        : report_error(handle, V_R_UnlockBuffer, V_DD_UNLOCK);
 }
 
 v_error __cdecl
@@ -1104,6 +1379,8 @@ V_GetBufferDC(v_buffer_group group, v_u32 index, HDC *dc)
     status = finish_submissions(group->owner);
     if (status != V_SUCCESS)
         return report_error(group ? group->owner : NULL, V_R_GetBufferDC, status);
+    if (!transfer_plane(group, (unsigned) index, 0))
+        return report_error(group->owner, V_R_GetBufferDC, V_DD_GETDC);
 
     info.bmiHeader.biSize = sizeof(info.bmiHeader);
     info.bmiHeader.biWidth = (LONG) group->width;
@@ -1180,7 +1457,8 @@ V_ReleaseBufferDC(v_buffer_group group, v_u32 index, HDC dc)
     access->previous_image = NULL;
     access->image = NULL;
     access->dc = NULL;
-    return V_SUCCESS;
+    return transfer_plane(group, (unsigned) index, 1) ? V_SUCCESS
+        : report_error(group->owner, V_R_ReleaseBufferDC, V_DD_RELEASEDC);
 }
 
 static v_error
@@ -1206,6 +1484,8 @@ present_window(v_buffer_group group, unsigned index)
         return V_DD_BLT;
     if (client.right <= client.left || client.bottom <= client.top)
         return V_SUCCESS;
+    if (!transfer_plane(group, index, 0))
+        return V_DD_BLT;
     pixels = allocate(width * height * sizeof(*pixels));
     if (!pixels)
         return V_ALLOC_FAILED;
@@ -1355,6 +1635,18 @@ display_rect(v_rect *out, const v_rect *requested, v_buffer_group group)
            && (unsigned) out->right <= group->width && (unsigned) out->bottom <= group->height;
 }
 
+static int
+windowed_client_rect(v_handle handle, const v_rect *requested)
+{
+    RECT client;
+    POINT origin = { 0, 0 };
+
+    return requested && handle->window && handle->display_type == V_WINDOWED_APP
+        && GetClientRect(handle->window, &client) && ClientToScreen(handle->window, &origin)
+        && requested->left == origin.x && requested->top == origin.y
+        && requested->right == origin.x + client.right && requested->bottom == origin.y + client.bottom;
+}
+
 v_error __cdecl
 V_BltDisplayBuffer(v_handle handle, v_buffer_group dst, v_u32 dst_index, v_rect *dst_rect,
                    v_buffer_group src, v_u32 src_index, v_rect *src_rect)
@@ -1372,11 +1664,16 @@ V_BltDisplayBuffer(v_handle handle, v_buffer_group dst, v_u32 dst_index, v_rect 
         return report_error(handle, V_R_BltDisplayBuffer, V_INVALID_BUFFER);
     if (plane_access(src, (unsigned) src_index)->borrower || plane_access(dst, (unsigned) dst_index)->borrower)
         return report_error(handle, V_R_BltDisplayBuffer, V_CMDBUFFER_INUSE);
+    if (dst_index == 0 && (dst->surface.buffer_mask & V_SURFACE_PRIMARY)
+        && windowed_client_rect(handle, dst_rect))
+        dst_rect = NULL;
     if (!display_rect(&dr, dst_rect, dst) || !display_rect(&sr, src_rect, src))
         return report_error(handle, V_R_BltDisplayBuffer, V_PARAM_ERROR);
     status = finish_submissions(handle);
     if (status != V_SUCCESS)
         return report_error(handle, V_R_BltDisplayBuffer, status);
+    if (!transfer_plane(src, (unsigned) src_index, 0) || !transfer_plane(dst, (unsigned) dst_index, 0))
+        return report_error(handle, V_R_BltDisplayBuffer, V_DD_BLT);
     source = plane_pixels(src, (unsigned) src_index) + sr.top * src->width + sr.left;
     target = plane_pixels(dst, (unsigned) dst_index) + dr.top * dst->width + dr.left;
     src_width = (unsigned) (sr.right - sr.left);
@@ -1385,7 +1682,7 @@ V_BltDisplayBuffer(v_handle handle, v_buffer_group dst, v_u32 dst_index, v_rect 
     dst_height = (unsigned) (dr.bottom - dr.top);
     pitch = src->width;
 
-    if (plane_pixels(src, (unsigned) src_index) == plane_pixels(dst, (unsigned) dst_index)) {
+    if (planes_overlap(src, (unsigned) src_index, dst, (unsigned) dst_index)) {
         snapshot = allocate(src_width * src_height * sizeof(*snapshot));
         if (!snapshot)
             return report_error(handle, V_R_BltDisplayBuffer, V_ALLOC_FAILED);
@@ -1402,6 +1699,8 @@ V_BltDisplayBuffer(v_handle handle, v_buffer_group dst, v_u32 dst_index, v_rect 
     }
     if (snapshot)
         release(snapshot);
+    if (!transfer_plane(dst, (unsigned) dst_index, 1))
+        return report_error(handle, V_R_BltDisplayBuffer, V_DD_BLT);
     if (dst_index == 0 && (dst->surface.buffer_mask & V_SURFACE_PRIMARY))
         return report_error(handle, V_R_BltDisplayBuffer, present_window(dst, 0));
     return V_SUCCESS;
@@ -1417,7 +1716,7 @@ V_ReadBuffer(v_handle handle, v_buffer_group group, v_u32 index,
     unsigned row_bytes, row, pixel_bytes;
     v_error result;
 
-    if (!handle || !group || group->owner != handle || !output)
+    if (!handle || !group || !group->pixels || group->owner != handle || !output)
         return report_error(handle, V_R_ReadBuffer, V_PARAM_ERROR);
     if (index >= group->count)
         return report_error(handle, V_R_ReadBuffer, V_INVALID_BUFFER);
@@ -1436,6 +1735,8 @@ V_ReadBuffer(v_handle handle, v_buffer_group group, v_u32 index,
     result = finish_submissions(handle);
     if (result != V_SUCCESS)
         return report_error(handle, V_R_ReadBuffer, result);
+    if (!transfer_plane(group, (unsigned) index, 0))
+        return report_error(handle, V_R_ReadBuffer, V_CANNOT_ISSUE_COMMANDS);
     pixels = plane_pixels(group, (unsigned) index);
     for (row = 0; row < height; ++row) {
         const unsigned short *source = pixels + (y + row) * group->width + x;
@@ -1448,13 +1749,34 @@ V_ReadBuffer(v_handle handle, v_buffer_group group, v_u32 index,
 }
 
 static v_error
+validate_surface_layout(v_buffer_group group, const struct rr_surface_layout *layout)
+{
+    if (!group || !layout->width || layout->height != group->height)
+        return V_PARAM_ERROR;
+    if (layout->format == group->format && layout->width == group->width)
+        return V_SUCCESS;
+
+    /* A 16-bit allocation can expose two 8-bit texels per storage word. */
+    if (!group->surface.buffer_mask && group->count == 1 && ov_color_bytes(group->format) == 2
+        && ov_color_bytes(layout->format) == 1 && layout->width == 2 * group->width)
+        return V_SUCCESS;
+    return V_PARAM_ERROR;
+}
+
+static v_error
 validate_memory_target(v_buffer_group group, const struct rr_upload *upload)
 {
     unsigned bytes, plane_size, pitch, span;
 
     if (!group || upload->index >= group->count)
         return V_PARAM_ERROR;
+    if (!upload->format && (validate_surface_layout(group, &upload->layout) != V_SUCCESS
+        || upload->width > upload->layout.width || upload->height > upload->layout.height))
+        return V_PARAM_ERROR;
     bytes = ov_color_bytes(group->format);
+    if (!upload->format && upload->layout.width != group->width)
+        return ov_upload_span(upload->width, upload->height, 2 * group->width, 1)
+               ? V_SUCCESS : V_PARAM_ERROR;
     if (!bytes) {
         pitch = surface_row_bytes(group->format, upload->width);
         return !upload->format && !upload->offset && upload->width <= group->width
@@ -1481,7 +1803,7 @@ record_upload(v_cmdbuffer buffer, const struct rr_command *command)
     unsigned short *copy;
     struct rr_command *queued;
 
-    pixel_bytes = ov_color_bytes(command->group->format);
+    pixel_bytes = ov_color_bytes(upload->format ? command->group->format : upload->layout.format);
     span = pixel_bytes ? ov_upload_span(upload->width, upload->height, upload->pitch, pixel_bytes)
                        : ov_upload_span((upload->width + 1) / 2, upload->height, upload->pitch, 1);
     if (!span)
@@ -1590,6 +1912,7 @@ record_destination(v_cmdbuffer buffer, unsigned words, unsigned dma)
     candidate = buffer->callback(handle, buffer);
     --handle->active_callbacks;
     buffer->in_callback = 0;
+    collect_released_views(handle);
     for (next = handle->buffers; next; next = next->next)
         if (next == candidate && !next->pending && !next->in_callback && command_space(next, words, dma))
             return next;
@@ -1597,7 +1920,7 @@ record_destination(v_cmdbuffer buffer, unsigned words, unsigned dma)
 }
 
 static void
-append_fifo(v_cmdbuffer buffer, unsigned port, v_u32 *words, unsigned count)
+append_fifo(v_cmdbuffer buffer, unsigned port, v_u32 *words, unsigned count, unsigned owned)
 {
     struct rr_command *command = &buffer->commands[buffer->count++];
 
@@ -1606,6 +1929,7 @@ append_fifo(v_cmdbuffer buffer, unsigned port, v_u32 *words, unsigned count)
     command->value.fifo.words = words;
     command->value.fifo.count = count;
     command->value.fifo.port = port;
+    command->value.fifo.owned = owned;
     buffer->completion = V_SUCCESS;
 }
 
@@ -1616,7 +1940,7 @@ V_AddToCmdList(v_cmdbuffer *list, v_u32 entries)
     v_cmdbuffer buffer;
     v_u32 *words;
 
-    if (!original || !entries || entries > INT_MAX / sizeof(*words)) {
+    if (!original || entries > INT_MAX / sizeof(*words)) {
         report_error(original ? original->owner : NULL, V_R_AddToCmdList, V_PARAM_ERROR);
         return NULL;
     }
@@ -1624,17 +1948,16 @@ V_AddToCmdList(v_cmdbuffer *list, v_u32 entries)
         report_error(original->owner, V_R_AddToCmdList, V_CMDBUFFER_INUSE);
         return NULL;
     }
+    if (!entries)
+        return original->command_words + original->raw_used;
     buffer = record_destination(original, (unsigned) entries, 0);
     if (!buffer) {
         report_error(original->owner, V_R_AddToCmdList, V_CMDBUFFER_TOO_SMALL);
         return NULL;
     }
-    words = allocate(entries * sizeof(*words));
-    if (!words) {
-        report_error(buffer->owner, V_R_AddToCmdList, V_ALLOC_FAILED);
-        return NULL;
-    }
-    append_fifo(buffer, V_WORD_FIFO_PORT, words, (unsigned) entries);
+    words = buffer->command_words + buffer->raw_used;
+    append_fifo(buffer, V_WORD_FIFO_PORT, words, (unsigned) entries, 0);
+    buffer->raw_used += (unsigned) entries;
     buffer->used += (unsigned) entries;
     *list = buffer;
     return words;
@@ -1671,7 +1994,7 @@ V_AddToDMAList(v_cmdbuffer *list, v_u32 port, v_memory memory, v_u32 *address, v
         return report_error(handle, V_R_AddToDMAList, V_ALLOC_FAILED);
     for (i = 0; i < bytes; ++i)
         ((unsigned char *) copy)[i] = ((const unsigned char *) address)[i];
-    append_fifo(buffer, (unsigned) port, copy, (unsigned) count);
+    append_fifo(buffer, (unsigned) port, copy, (unsigned) count, 1);
     ++buffer->dma_used;
     *list = buffer;
     return V_SUCCESS;
@@ -1694,7 +2017,7 @@ openrredline_record(v_cmdbuffer *list, const struct rr_command *command)
     v_cmdbuffer buffer = list ? *list : NULL;
     v_error status;
 
-    if (!buffer || !command || (command->group && command->group->owner != buffer->owner))
+    if (!buffer || !command || (command->group && (!command->group->pixels || command->group->owner != buffer->owner)))
         return V_PARAM_ERROR;
     if (buffer->pending)
         return V_CMDBUFFER_INUSE;
@@ -1711,8 +2034,12 @@ openrredline_record(v_cmdbuffer *list, const struct rr_command *command)
         && (unsigned) command->value.render.kind >= OV_RENDER_SETTING_COUNT)
         return V_PARAM_ERROR;
     if ((command->kind == RR_SET_TEXTURE || command->kind == RR_SET_TEXTURE_BASIC)
-        && (!has_color(command->group) ||
-        !ov_texture_size_valid(command->group->width, command->group->height)))
+        && (!has_color(command->group)
+        || validate_surface_layout(command->group, &command->value.texture_attributes.layout) != V_SUCCESS
+        || command->value.texture_attributes.layout.width > OV_RASTER_PIXEL_LIMIT
+        || (command->kind == RR_SET_TEXTURE
+            && !ov_texture_size_valid(command->value.texture_attributes.layout.width,
+                                      command->value.texture_attributes.layout.height))))
         return V_PARAM_ERROR;
     if (command->kind == RR_FILL_RECTANGLE
         && (!command->group || command->value.fill.index >= command->group->count))
@@ -1930,8 +2257,10 @@ apply_state(struct rr_draw_state *draw, const struct rr_command *command)
         case RR_SET_TEXTURE_BASIC:
             draw->texture = command->group;
             draw->texture_index = 0;
-            if (command->kind == RR_SET_TEXTURE || !draw->format[0])
-                draw->format[0] = command->group->format;
+            draw->texture_view_width = command->value.texture_attributes.layout.width != command->group->width
+                ? command->value.texture_attributes.layout.width : 0;
+            if (command->kind == RR_SET_TEXTURE || !draw->format[0] || draw->texture_view_width)
+                draw->format[0] = command->value.texture_attributes.layout.format;
             draw->stride[0] = (unsigned) V_GetBufferLinebytes(command->group, 0);
             if (indexed_texture(command->group->format)) {
                 unsigned i;
@@ -1953,6 +2282,8 @@ apply_state(struct rr_draw_state *draw, const struct rr_command *command)
             break;
         }
         case RR_SET_TEXTURE_BASE:
+            if (draw->texture != command->group || draw->texture_index != command->value.plane.index)
+                draw->texture_view_width = 0;
             draw->texture = command->group;
             draw->texture_index = command->value.plane.index;
             if (command->value.plane.stride) {
@@ -2040,7 +2371,7 @@ static unsigned
 draw_plane_format(const struct rr_draw_state *draw, enum rr_plane_role role)
 {
     v_buffer_group group = role == RR_SOURCE_PLANE ? draw->texture : draw->destination;
-    return draw->format[role] ? draw->format[role] : group->format;
+    return draw->format[role] ? draw->format[role] : group ? group->format : 0;
 }
 
 static int
@@ -2062,6 +2393,18 @@ draw_plane_fits(const struct rr_draw_state *draw, enum rr_plane_role role)
 }
 
 static int
+texture_fits(const struct rr_draw_state *draw)
+{
+    v_buffer_group group = draw->texture;
+
+    if (!draw->texture_view_width)
+        return draw_plane_fits(draw, RR_SOURCE_PLANE);
+    return is_color_plane(group, draw->texture_index) && !group_borrowed(group)
+        && ov_color_bytes(draw_plane_format(draw, RR_SOURCE_PLANE)) == 1
+        && draw->stride[RR_SOURCE_PLANE] == draw->texture_view_width;
+}
+
+static int
 draw_target_valid(const struct rr_draw_state *draw)
 {
     if (!draw_plane_fits(draw, RR_DESTINATION_PLANE))
@@ -2070,10 +2413,8 @@ draw_target_valid(const struct rr_draw_state *draw)
         return 0;
     if (draw->src_func == V_SRCFUNC_NOTEXTURE)
         return 1;
-    return draw_plane_fits(draw, RR_SOURCE_PLANE)
-        && ov_texture_size_valid(draw->texture->width, draw->texture->height)
-        && plane_pixels(draw->texture, draw->texture_index)
-           != plane_pixels(draw->destination, draw->destination_index);
+    return texture_fits(draw)
+        && !planes_overlap(draw->texture, draw->texture_index, draw->destination, draw->destination_index);
 }
 
 static int
@@ -2124,6 +2465,8 @@ fifo_memory(v_handle handle, struct rr_fifo_reader *reader, v_u32 opcode, int ex
     plane_size = row_bytes * group->height;
     if (width > plane_size - offset || height - 1 > (plane_size - offset - width) / pitch)
         return 0;
+    if (handle->board && (bytes != 2 || ((offset | pitch | width) & 1)))
+        return 0;
 
     port = bytes == 2 ? V_SHORT_FIFO_PORT : V_BYTE_FIFO_PORT;
     if (clear && !rr_fifo_word(reader, port, &pattern))
@@ -2161,6 +2504,9 @@ fifo_memory(v_handle handle, struct rr_fifo_reader *reader, v_u32 opcode, int ex
                 }
             }
         }
+        if (execute && handle->board
+            && !rr_board_write(handle->board, address + row * pitch, pixels + (offset + row * pitch) / 2, width))
+            return 0;
     }
     return 1;
 }
@@ -2168,8 +2514,30 @@ fifo_memory(v_handle handle, struct rr_fifo_reader *reader, v_u32 opcode, int ex
 static v_error execute_command(v_handle handle, const struct rr_command *command);
 
 static int
+board_lookup_valid(const struct rr_draw_state *draw)
+{
+    const unsigned *state = draw->color.render;
+
+    return draw_plane_format(draw, RR_SOURCE_PLANE) == V_PIXFMT_565
+        && draw_plane_format(draw, RR_DESTINATION_PLANE) == V_PIXFMT_565
+        && state[OV_ALU_MODE] == V_ALUMODE_SRC && (state[OV_PLANE_MASK] & 65535u) == 65535u
+        && !draw->color.blend && !state[OV_SRC_BGR] && !state[OV_DST_BGR]
+        && !state[OV_FOG_ENABLE] && !state[OV_DITHER_ENABLE];
+}
+
+static int
 validate_command(v_handle handle, struct rr_draw_state *draw, const struct rr_command *command)
 {
+    if (handle->board && (command->kind == RR_DRAW_SEGMENT
+        || command->kind == RR_RASTER_FILL || command->kind == RR_RASTER_BLIT || command->kind == RR_BLIT
+        || command->kind == RR_MEMORY_FILL))
+        return 0;
+    if (handle->board && command->kind == RR_DRAW_HOST && command->value.host.kind != RR_HOST_QSPANS
+        && (command->value.host.kind != RR_HOST_LOOKUP || !board_lookup_valid(draw)))
+        return 0;
+    if (handle->board && (command->kind == RR_UPLOAD || command->kind == RR_FILL_RECTANGLE)
+        && ov_color_bytes(command->group->format) != 2)
+        return 0;
     if (group_borrowed(command->group))
         return 0;
     if (command->kind == RR_SET_DESTINATION && !has_color(command->group))
@@ -2291,12 +2659,13 @@ draw_primitive(const struct rr_draw_state *draw, const struct rr_command *comman
 
     if (draw->src_func != V_SRCFUNC_NOTEXTURE) {
         sampler.pixels = plane_pixels(draw->texture, draw->texture_index);
-        sampler.width = draw->texture->width;
+        sampler.width = draw->texture_view_width ? draw->texture_view_width : draw->texture->width;
         sampler.height = draw->texture->height;
         sampler.clamp = draw->clamp;
         sampler.format = draw_plane_format(draw, RR_SOURCE_PLANE);
         sampler.function = draw->src_func;
         sampler.palette = NULL;
+        sampler.packed_8bit = draw->texture_view_width != 0;
         if (indexed_texture(sampler.format)) {
             sampler.format -= 4;
             sampler.palette = draw->texture_palette;
@@ -2473,6 +2842,16 @@ memory_rectangle(const struct rr_command *command)
     unsigned pitch = area->format ? area->target_pitch / bytes : group->width;
     unsigned short *pixels = plane_pixels(group, area->index);
 
+    if (!area->format && area->layout.width != group->width) {
+        const unsigned short *src = area->data;
+        unsigned char *dst = (unsigned char *) pixels;
+        unsigned row, column;
+
+        for (row = 0; row < area->height; ++row)
+            for (column = 0; column < area->width; ++column)
+                dst[row * area->layout.width + column] = (unsigned char) src[row * area->width + column];
+        return;
+    }
     if (area->offset)
         pixels += area->offset / bytes;
 
@@ -2560,14 +2939,132 @@ raster_rectangle(struct rr_draw_state *draw, const struct rr_command *command)
 }
 
 static v_error
+board_draw(v_handle handle, const struct rr_command *command)
+{
+    const struct rr_draw_state *draw = &handle->draw;
+    struct rr_board_surface target, texture, depth;
+    const struct rr_board_surface *source = NULL, *depth_surface = NULL;
+
+    target.address = V_GetBufferAddress(draw->destination, draw->destination_index);
+    target.width = draw->destination->width;
+    target.height = draw->destination->height;
+    target.pitch = V_GetBufferLinebytes(draw->destination, draw->destination_index);
+    target.format = draw_plane_format(draw, RR_DESTINATION_PLANE);
+    if (draw->src_func != V_SRCFUNC_NOTEXTURE) {
+        texture.address = V_GetBufferAddress(draw->texture, draw->texture_index);
+        texture.width = draw->texture_view_width ? draw->texture_view_width : draw->texture->width;
+        texture.height = draw->texture->height;
+        texture.pitch = V_GetBufferLinebytes(draw->texture, draw->texture_index);
+        texture.format = draw_plane_format(draw, RR_SOURCE_PLANE);
+        source = &texture;
+    }
+    if (uses_depth(draw)) {
+        depth.address = V_GetBufferAddress(draw->depth, draw->depth_index);
+        depth.width = draw->depth->width;
+        depth.height = draw->depth->height;
+        depth.pitch = V_GetBufferLinebytes(draw->depth, draw->depth_index);
+        depth.format = draw->depth->format;
+        depth_surface = &depth;
+    }
+    if (command->kind == RR_DRAW_HOST)
+        return rr_board_qspans(handle->board, &target, source, draw->src_func, draw->clamp,
+                               depth_surface, &draw->color, draw->depth_mode, draw->depth_write,
+                               command->value.host.data, command->value.host.width)
+            ? V_SUCCESS : V_CANNOT_ISSUE_COMMANDS;
+    return rr_board_triangle(handle->board, &target, source, draw->src_func, draw->clamp,
+                             depth_surface, &draw->color, draw->depth_mode, draw->depth_write,
+                             draw->depth_value, &command->value.triangle) ? V_SUCCESS : V_CANNOT_ISSUE_COMMANDS;
+}
+
+static v_error
+board_upload(v_handle handle, const struct rr_command *command)
+{
+    const struct rr_upload *area = &command->value.upload;
+    v_foreignAddress address = V_GetBufferAddress(command->group, area->index) + area->offset;
+    unsigned row_bytes = area->width * 2u;
+    unsigned pitch = area->format ? area->target_pitch : command->group->width * 2u;
+    const unsigned short *pixels = area->data;
+    unsigned row;
+
+    if (!area->format && area->layout.width != command->group->width) {
+        if (!transfer_plane(command->group, area->index, 0))
+            return V_CANNOT_ISSUE_COMMANDS;
+        memory_rectangle(command);
+        return transfer_plane(command->group, area->index, 1) ? V_SUCCESS : V_CANNOT_ISSUE_COMMANDS;
+    }
+    if (pitch == row_bytes)
+        return rr_board_write(handle->board, address, pixels, row_bytes * area->height)
+            ? V_SUCCESS : V_CANNOT_ISSUE_COMMANDS;
+    for (row = 0; row < area->height; ++row)
+        if (!rr_board_write(handle->board, address + row * pitch, pixels + row * area->width, row_bytes))
+            return V_CANNOT_ISSUE_COMMANDS;
+    return V_SUCCESS;
+}
+
+static v_error
+board_fill(v_handle handle, const struct rr_command *command)
+{
+    const struct rr_fill *fill = &command->value.fill;
+    v_buffer_group group = command->group;
+    unsigned width, height, pitch = V_GetBufferLinebytes(group, fill->index);
+    v_foreignAddress address = V_GetBufferAddress(group, fill->index);
+
+    if (fill->x >= group->width || fill->y >= group->height)
+        return V_SUCCESS;
+    width = group->width - fill->x;
+    height = group->height - fill->y;
+    if (fill->width < width)
+        width = fill->width;
+    if (fill->height < height)
+        height = fill->height;
+    if (!width || !height)
+        return V_SUCCESS;
+    return rr_board_fill(handle->board, address + pitch * fill->y + fill->x * 2,
+                         pitch, width, height, fill->pixel) ? V_SUCCESS : V_CANNOT_ISSUE_COMMANDS;
+}
+
+static v_error
+board_lookup(v_handle handle, const struct rr_host_rectangle *rect)
+{
+    const struct rr_draw_state *draw = &handle->draw;
+    v_foreignAddress base = V_GetBufferAddress(draw->destination, draw->destination_index);
+    v_foreignAddress table = V_GetBufferAddress(draw->texture, draw->texture_index);
+    unsigned pitch = V_GetBufferLinebytes(draw->destination, draw->destination_index);
+    unsigned left, top, row;
+    unsigned width = visible_axis(rect->x, rect->width, draw->destination->width,
+                                  draw->color.render[OV_SCISSOR_X], &left);
+    unsigned height = visible_axis(rect->y, rect->height, draw->destination->height,
+                                   draw->color.render[OV_SCISSOR_Y], &top);
+
+    if (!table || !base)
+        return V_CANNOT_ISSUE_COMMANDS;
+    /* Every RGB565 table entry has implicit alpha 255. */
+    if (draw->color.render[OV_ALPHA_REJECT] && draw->color.render[OV_ALPHA_THRESHOLD] >= 255u)
+        return V_SUCCESS;
+    for (row = top; width && row < top + height; ++row) {
+        const unsigned char *input = (const unsigned char *) rect->data + row * rect->pitch + left;
+        v_foreignAddress address = base + (rect->y + row) * pitch + (rect->x + left) * 2u;
+
+        if (!rr_board_lookup(handle->board, table, address, input, width))
+            return V_CANNOT_ISSUE_COMMANDS;
+    }
+    return V_SUCCESS;
+}
+
+static v_error
 execute_command(v_handle handle, const struct rr_command *command)
 {
     switch (command->kind) {
         case RR_UPLOAD:
+            if (handle->board)
+                return board_upload(handle, command);
+            /* Fall through. */
         case RR_MEMORY_FILL:
             memory_rectangle(command);
             break;
         case RR_FILL_RECTANGLE:
+            if (handle->board)
+                return board_fill(handle, command);
             fill_rectangle(command->group, &command->value.fill);
             break;
         case RR_RASTER_FILL:
@@ -2621,10 +3118,16 @@ execute_command(v_handle handle, const struct rr_command *command)
             break;
         }
         case RR_DRAW_TRIANGLE:
+            if (handle->board)
+                return board_draw(handle, command);
+            /* Fall through. */
         case RR_DRAW_SEGMENT:
             draw_primitive(&handle->draw, command);
             break;
         case RR_DRAW_HOST:
+            if (handle->board)
+                return command->value.host.kind == RR_HOST_QSPANS
+                    ? board_draw(handle, command) : board_lookup(handle, &command->value.host);
             if (command->value.host.kind == RR_HOST_PALETTE) {
                 v_error status = load_display_palette(handle, &command->value.host);
                 if (status != V_SUCCESS) {
@@ -2667,6 +3170,8 @@ execute_submission(v_handle handle, v_cmdbuffer buffer)
         if (status != V_SUCCESS)
             break;
     }
+    if (status == V_SUCCESS && handle->board && !rr_board_flush(handle->board))
+        status = V_CANNOT_ISSUE_COMMANDS;
     if (workspace.words)
         release(workspace.words);
     V_ResetCmdBuffer(buffer);

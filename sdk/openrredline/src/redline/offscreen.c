@@ -3,6 +3,16 @@
 
 #include "../commands.h"
 
+static struct rr_surface_layout
+surface_layout(const v_surface *surface)
+{
+    struct rr_surface_layout layout;
+    layout.width = (unsigned) surface->width;
+    layout.height = (unsigned) surface->height;
+    layout.format = (unsigned) surface->pixel_fmt;
+    return layout;
+}
+
 vl_error __cdecl
 VL_OpenVerite(HWND window, v_handle *handle)
 {
@@ -191,6 +201,7 @@ VL_LoadBuffer(v_cmdbuffer *buffer, v_surface *surface, v_u32 index,
     command.value.upload.pitch = (unsigned) data_linebytes;
     command.value.upload.memory = data_memory;
     command.value.upload.data = data_addr;
+    command.value.upload.layout = surface_layout(surface);
     return record(buffer, &command);
 }
 
@@ -375,9 +386,10 @@ VL_SetTexturePalette(v_cmdbuffer *buffer, v_u32 start, v_u32 count, v_u32 *color
 }
 
 static void
-record_surface_palette(struct rr_command *command, const v_surface *surface)
+record_texture_layout(struct rr_command *command, const v_surface *surface)
 {
     unsigned i;
+    command->value.texture_attributes.layout = surface_layout(surface);
     if (is_indexed_texture(surface->pixel_fmt))
         for (i = 0; i < 16; ++i)
             command->value.texture_attributes.palette[i] =
@@ -398,7 +410,7 @@ VL_InstallTextureMap(v_cmdbuffer *buffer, v_surface *surface)
     command.value.texture_attributes.binding.chroma_mask = (unsigned) surface->chroma_mask;
     command.value.texture_attributes.bgr = surface->bgr != 0;
     command.value.texture_attributes.no_pad = surface->color_pad == 0;
-    record_surface_palette(&command, surface);
+    record_texture_layout(&command, surface);
     return record(buffer, &command);
 }
 
@@ -410,7 +422,7 @@ VL_InstallTextureMapBasic(v_cmdbuffer *buffer, v_surface *surface)
     if (!surface || !surface->buffer_group)
         return VL_PARAM_ERROR;
     command.group = surface->buffer_group;
-    record_surface_palette(&command, surface);
+    record_texture_layout(&command, surface);
     return record(buffer, &command);
 }
 
@@ -725,9 +737,12 @@ static vl_error
 record_base(v_cmdbuffer *buffer, struct rr_command *command, v_u32 address)
 {
     v_handle handle = buffer && *buffer ? V_GetCmdBufferHandle(*buffer) : NULL;
-    unsigned offset;
+    unsigned offset = 0;
 
-    command->group = openrredline_resolve_address(handle, address, &command->value.plane.index, &offset);
+    if (command->kind == RR_SET_TEXTURE_BASE)
+        command->group = openrredline_resolve_texture(handle, address, &command->value.plane.index);
+    else
+        command->group = openrredline_resolve_address(handle, address, &command->value.plane.index, &offset);
     if (!command->group || offset)
         return VL_PARAM_ERROR;
     return record(buffer, command);

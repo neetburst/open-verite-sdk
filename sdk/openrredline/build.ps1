@@ -5,8 +5,10 @@ param(
     [string] $OutputDirectory,
 
     [string] $ToolchainBin,
+    [string] $WatcomBin,
 
-    [switch] $RunSmoke
+    [switch] $RunSmoke,
+    [switch] $RunBoardSmoke
 )
 
 $ErrorActionPreference = 'Stop'
@@ -53,6 +55,9 @@ $linkFlags = @(
 $dllFlags = $linkFlags + @('-shared', '-Wl,--entry,0')
 
 $outputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
+if ($WatcomBin) {
+    $WatcomBin = (Resolve-Path -LiteralPath $WatcomBin).Path
+}
 [void] [System.IO.Directory]::CreateDirectory($outputPath)
 $originalPath = $env:PATH
 Push-Location -LiteralPath $outputPath
@@ -64,6 +69,9 @@ try {
         (Join-Path $PSScriptRoot 'src/verite/scaffold.c'),
         (Join-Path $PSScriptRoot 'src/verite/error.c'),
         (Join-Path $PSScriptRoot 'src/verite/fifo.c'),
+        (Join-Path $PSScriptRoot 'src/verite/board.c'),
+        (Join-Path $PSScriptRoot 'src/verite/board_pci.c'),
+        (Join-Path $PSScriptRoot 'src/verite/board_draw.c'),
         (Join-Path $PSScriptRoot 'src/affine.c'),
         (Join-Path $PSScriptRoot 'src/verite/offscreen.c'),
         (Join-Path $PSScriptRoot 'src/verite/exports.def'),
@@ -147,6 +155,20 @@ try {
         'libredline.dll.a', 'libverite.dll.a', '-lkernel32',
         '-o', 'openrredline-drawing.exe'
     ))
+    Invoke-Compiler ($compileFlags + $linkFlags + @(
+        '-Wl,--entry,_openrredline_board_entry@0',
+        (Join-Path $PSScriptRoot 'tests/board_smoke.c'),
+        'libredline.dll.a', 'libverite.dll.a', '-lkernel32', '-o', 'openrredline-board.exe'
+    ))
+    if ($WatcomBin) {
+        & (Join-Path $PSScriptRoot 'win95/build.ps1') -OutputDirectory $outputPath -WatcomBin $WatcomBin
+        Invoke-Compiler ($compileFlags + $linkFlags + @(
+            '-Wl,--entry,_ovpci_probe_entry@0',
+            (Join-Path $PSScriptRoot 'win95/pci_probe.c'),
+            (Join-Path $PSScriptRoot 'src/verite/board_pci.c'),
+            '-lkernel32', '-luser32', '-o', 'OVPROBE.EXE'
+        ))
+    }
 
     $packagedHeaders = Join-Path $outputPath 'include/openrredline'
     [void] [System.IO.Directory]::CreateDirectory($packagedHeaders)
@@ -160,6 +182,12 @@ try {
             if ($LASTEXITCODE -ne 0) {
                 throw "OpenRRedline $probe probe failed with exit code $LASTEXITCODE."
             }
+        }
+    }
+    if ($RunBoardSmoke) {
+        & './openrredline-board.exe'
+        if ($LASTEXITCODE -ne 0) {
+            throw "OpenRRedline board probe failed with exit code $LASTEXITCODE."
         }
     }
 } finally {

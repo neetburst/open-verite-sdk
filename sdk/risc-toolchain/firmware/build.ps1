@@ -2,7 +2,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)] [string] $ToolchainDirectory,
-    [Parameter(Mandatory)] [string] $OutputDirectory
+    [Parameter(Mandatory)] [string] $OutputDirectory,
+    [switch] $Win95Pci
 )
 
 $ErrorActionPreference = 'Stop'
@@ -22,14 +23,15 @@ function Invoke-Tool {
 
 New-Item -ItemType Directory -Force -Path $output | Out-Null
 $layout = Join-Path $output 'layout.ld'
-Invoke-Tool $driver @("-B$toolDirectory/", '-x', 'assembler-with-cpp', '-E', '-P', '-nostdinc',
-    (Join-Path $PSScriptRoot 'layout.ld.S'), '-o', $layout)
+$defines = if ($Win95Pci) { @('-DVUC_WIN95_PCI') } else { @() }
+Invoke-Tool $driver (@("-B$toolDirectory/", '-x', 'assembler-with-cpp', '-E', '-P', '-nostdinc',
+    (Join-Path $PSScriptRoot 'layout.ld.S'), '-o', $layout) + $defines)
 $objects = foreach ($unit in 'dispatch', 'fill') {
     $object = Join-Path $output "$unit.o"
-    Invoke-Tool $driver @("-B$toolDirectory/", '-nostdinc', '-c', (Join-Path $PSScriptRoot "$unit.S"), '-o', $object)
+    Invoke-Tool $driver (@("-B$toolDirectory/", '-nostdinc', '-c', (Join-Path $PSScriptRoot "$unit.S"), '-o', $object) + $defines)
     $object
 }
-$image = Join-Path $output 'open-verite.uc'
+$image = Join-Path $output $(if ($Win95Pci) { 'open-verite-pci.uc' } else { 'open-verite.uc' })
 $pendingImage = Join-Path $output "open-verite-$PID.uc.tmp"
 try {
     Invoke-Tool $linker (@('-s', '-T', $layout, '-o', $pendingImage) + $objects)

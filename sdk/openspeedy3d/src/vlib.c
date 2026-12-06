@@ -3513,6 +3513,7 @@ execute_submission(struct openspeedy3d_cmdbuffer *buffer)
                     sampler.format = context->texture_format ? context->texture_format : context->destination_format;
                     sampler.function = context->src_func;
                     sampler.palette = NULL;
+                    sampler.packed_8bit = 0;
                     if (indexed_four(sampler.format)) {
                         sampler.format -= V_PIXFMT_4I_565 - V_PIXFMT_565;
                         sampler.palette = context->texture_palette;

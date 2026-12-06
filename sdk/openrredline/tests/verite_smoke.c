@@ -158,6 +158,51 @@ test_buffer(v_handle handle, v_cmdbuffer commands)
 }
 
 static int
+test_video_memory(v_handle handle, v_cmdbuffer commands)
+{
+    typedef v_error (__cdecl *memory_fn)(v_handle, v_u32 *, v_u32 *);
+    typedef v_error (__cdecl *largest_fn)(v_handle, v_buffer_group *, v_u32 *, v_u32);
+    memory_fn query = (memory_fn) VL_GetExtensionFunction("V_GetAvailableVidMem");
+    largest_fn largest = (largest_fn) VL_GetExtensionFunction("V_GetLargestBuffer");
+    v_buffer_group pool, view, probe;
+    v_surface *surface_view;
+    v_u32 total, free_before, free_after, bytes, output;
+    v_foreignAddress base;
+    v_u16 *words;
+
+    if (!query || !largest || !VL_GetExtensionFunction("V_EnumDisplayModes")
+        || query(handle, &total, &free_before) != V_SUCCESS || free_before > total
+        || V_PointBufferGroup(handle, &probe, &bytes, 0, 1, V_PIXFMT_565, 16, 208, 0) != V_SUCCESS
+        || bytes != 16u * 208u * 2u || V_GetBufferAddress(probe, 0) || V_LockBuffer(handle, probe, 0)
+        || V_DestroyBufferGroup(handle, probe) != V_SUCCESS
+        || largest(handle, &pool, &bytes, 320) != V_SUCCESS || bytes < 1024u * 1024u
+        || query(handle, &total, &free_after) != V_SUCCESS || free_after >= free_before)
+        return 24;
+    base = V_GetBufferAddress(pool, 0);
+    if (!base || V_PointBufferGroup(handle, &view, NULL, 0, 1, V_PIXFMT_565, 2, 1, base + 2) != V_SUCCESS
+        || V_GetBufferAddress(view, 0) != base + 2 || V_DestroyBufferGroup(handle, pool) != V_CMDBUFFER_INUSE)
+        return 25;
+    words = V_LockBuffer(handle, view, 0);
+    if (!words || V_LockBuffer(handle, pool, 0))
+        return 26;
+    words[0] = 0x07e0;
+    words[1] = 0x001f;
+    if (V_UnlockBuffer(handle, view, 0) != V_SUCCESS
+        || V_ReadBuffer(handle, pool, 0, 1, 0, 2, 1, 4, &output) != V_SUCCESS || output != 0x001f07e0u
+        || V_DestroyBufferGroup(handle, view) != V_SUCCESS
+        || VL_PointSurface(handle, &surface_view, 0, 1, V_PIXFMT_565, 2, 1, base + 2) != VL_SUCCESS
+        || VL_FillBuffer(&commands, surface_view, 0, 0, 0, 2, 1, 0xf800) != VL_SUCCESS
+        || V_DestroyBufferGroup(handle, surface_view->buffer_group) != V_SUCCESS
+        || V_DestroyBufferGroup(handle, pool) != V_CMDBUFFER_INUSE
+        || V_IssueCmdBuffer(handle, commands) != V_SUCCESS
+        || V_ReadBuffer(handle, pool, 0, 1, 0, 2, 1, 4, &output) != V_SUCCESS || output != 0xf800f800u
+        || V_DestroyBufferGroup(handle, pool) != V_SUCCESS
+        || query(handle, &total, &free_after) != V_SUCCESS || free_after != free_before)
+        return 27;
+    return 0;
+}
+
+static int
 test_byte_buffer(v_handle handle)
 {
     v_buffer_group group;
@@ -188,17 +233,21 @@ test_fifo(v_handle handle, v_cmdbuffer commands)
     v_buffer_group group;
     v_foreignAddress base;
     v_memory memory;
-    v_u32 *packet, data[2] = { 0x07e0ff00, 0x001fffff }, output[4];
+    v_u32 *packet, *cursor, data[2] = { 0x07e0ff00, 0x001fffff }, output[4];
     v_u32 space, dma;
 
     if (V_CreateBufferGroup(handle, &group, NULL, 0, 1, V_PIXFMT_565, 4, 2) != V_SUCCESS)
         return 17;
     base = V_GetBufferAddress(group, 0);
+    cursor = V_AddToCmdList(&commands, 0);
+    if (!cursor || V_GetCmdBufferFreeSpace(commands, &space, &dma) != V_SUCCESS
+        || space != 8 || dma != 3)
+        return 28;
+    cursor[0] = 13;
+    cursor[1] = base;
     packet = V_AddToCmdList(&commands, 6);
-    if (!packet)
+    if (packet != cursor || packet[0] != 13 || packet[1] != base)
         return 18;
-    packet[0] = 13;
-    packet[1] = base;
     packet[2] = 8;
     packet[3] = 8;
     packet[4] = 2;
@@ -370,6 +419,8 @@ run_probe(void)
     status = test_memory(handle, other, commands);
     if (!status)
         status = test_buffer(handle, commands);
+    if (!status)
+        status = test_video_memory(handle, commands);
     if (!status)
         status = test_byte_buffer(handle);
     if (!status)

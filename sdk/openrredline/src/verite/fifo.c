@@ -148,6 +148,10 @@ bind_plane(v_handle handle, struct rr_command *command, v_u32 address)
 {
     unsigned offset;
 
+    if (command->kind == RR_SET_TEXTURE_BASE) {
+        command->group = openrredline_resolve_texture(handle, address, &command->value.plane.index);
+        return command->group != NULL;
+    }
     command->group = openrredline_resolve_address(handle, address, &command->value.plane.index, &offset);
     return command->group && !offset;
 }

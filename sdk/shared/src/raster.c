@@ -80,6 +80,12 @@ interpolate_channel(const unsigned rgb[3], unsigned shift, double w0, double w1,
 static unsigned
 bounded_texel(ov_edge_value index, unsigned size, unsigned mask, unsigned clamp)
 {
+    if (!clamp && mask == UINT_MAX && (size & (size - 1))) {
+        /* The input coordinates are interpolated signed words plus a fixed-point offset. */
+        int wrapped = index < 0 ? -(int) ((unsigned) -index % size) : (int) ((unsigned) index % size);
+
+        return (unsigned) (wrapped < 0 ? wrapped + (int) size : wrapped);
+    }
     if (mask >= size)
         mask = size - 1;
     if (!clamp)
@@ -360,7 +366,10 @@ ov_sample_color(unsigned native, unsigned format, const unsigned *render)
 static unsigned
 point_texel(const ov_texture *texture, const unsigned *render, unsigned x, unsigned y)
 {
-    unsigned texel = texture->pixels[y * texture->width + x];
+    unsigned offset = y * texture->width + x;
+    unsigned texel = texture->packed_8bit
+        ? (texture->pixels[offset / 2] >> ((offset & 1u) * 8)) & 255u
+        : texture->pixels[offset];
     if (texture->palette)
         texel = texture->palette[texel & 15u];
     return ov_sample_color(texel, texture->format, render);
@@ -455,8 +464,8 @@ ov_draw_triangle(unsigned short *pixels, unsigned width, unsigned height,
         || width > OV_RASTER_PIXEL_LIMIT || height > OV_RASTER_PIXEL_LIMIT
         || pitch < width || pitch > INT_MAX / sizeof(*pixels) / height
         || !ov_triangle_valid(triangle)
-        || (texture && (!triangle->has_uv || !texture->pixels
-                        || !ov_texture_size_valid(texture->width, texture->height)))
+        || (texture && (!triangle->has_uv || !texture->pixels || !texture->width || !texture->height
+                        || texture->width > OV_RASTER_PIXEL_LIMIT || texture->height > OV_RASTER_PIXEL_LIMIT))
         || (depth && (!depth->pixels || depth->pitch < width
                       || depth->pitch > INT_MAX / sizeof(*pixels) / height)))
         return;

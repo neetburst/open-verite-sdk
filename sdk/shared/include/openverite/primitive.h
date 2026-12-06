@@ -28,6 +28,7 @@ typedef struct {
     unsigned width, height, clamp;
     unsigned format, function;
     const unsigned short *palette;
+    int packed_8bit;
 } ov_texture;
 
 enum {

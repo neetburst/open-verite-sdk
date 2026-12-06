@@ -47,6 +47,7 @@ static const struct opcode {
     { "step.rv", 0xd2, RRR }, { "step.iu", 0xd3, RRR },
     { "step.f", 0xd4, RRR }, { "step.gb", 0xd5, RRR },
     { "step.za", 0xd6, RRR }, { "step.cnt", 0xd7, RRR },
+    { "stepv.xy", 0xd8, RRR }, { "rdraw4", 0xfb, RRR },
     { "mbltfo", 0xe7, RRR }, { "fill", 0xe8, RRR },
     { "mbrush", 0xe9, RRR }, { "mblt", 0xea, RRR }, { "mbltf", 0xeb, RRR },
     { "cbrush8", 0xec, RRR }, { "cbrush16", 0xed, RRR }, { "cbrush32", 0xee, RRR },

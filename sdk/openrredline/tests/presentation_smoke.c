@@ -20,6 +20,8 @@ run_probe(HWND window, const RECT *initial, LONG style)
     v_surface *primary, *source;
     v_cmdbuffer commands;
     RECT rect;
+    POINT origin = { 0, 0 };
+    v_rect screen_rect;
     DEVMODEA display = { 0 };
     v_foreignAddress front, back;
     int result = 1;
@@ -41,6 +43,20 @@ run_probe(HWND window, const RECT *initial, LONG style)
         || !read_primary(handle, primary, 0) || readback.pixels[3][1] != 0xf800u
         || readback.pixels[3][2] != 0x001fu || VL_RestoreSurface(handle, primary) != VL_SUCCESS
         || !read_primary(handle, primary, 0) || readback.pixels[3][1] != 0xf800u)
+        goto cleanup;
+
+    result = 8;
+    if (!GetClientRect(window, &rect) || !ClientToScreen(window, &origin))
+        goto cleanup;
+    screen_rect.left = origin.x;
+    screen_rect.top = origin.y;
+    screen_rect.right = origin.x + rect.right;
+    screen_rect.bottom = origin.y + rect.bottom;
+    if (VL_FillBuffer(&commands, primary, 1, 0, 0, 4, 4, 0x07e0u) != VL_SUCCESS
+        || V_IssueCmdBufferAsync(handle, commands) != V_SUCCESS
+        || V_BltDisplayBuffer(handle, primary->buffer_group, 0, &screen_rect,
+                              primary->buffer_group, 1, NULL) != V_SUCCESS
+        || !read_primary(handle, primary, 0) || readback.pixels[3][1] != 0x07e0u)
         goto cleanup;
 
     result = 3;

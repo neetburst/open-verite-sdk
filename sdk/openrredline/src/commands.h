@@ -69,11 +69,16 @@ struct rr_fill {
     unsigned short pixel;
 };
 
+struct rr_surface_layout {
+    unsigned width, height, format;
+};
+
 struct rr_upload {
     unsigned width, height, pitch;
     unsigned index, offset, target_pitch, format, pixel;
     const void *data;
     v_memory memory;
+    struct rr_surface_layout layout;
 };
 
 struct rr_raster_rectangle {
@@ -102,6 +107,7 @@ struct rr_command {
         ov_texture_binding texture;
         struct {
             ov_texture_binding binding;
+            struct rr_surface_layout layout;
             unsigned bgr, no_pad;
             unsigned palette[16];
         } texture_attributes;
@@ -137,15 +143,17 @@ struct rr_command {
         } segment;
         struct {
             v_u32 *words;
-            unsigned count, port;
+            unsigned count, port, owned;
         } fifo;
     } value;
 };
 
 /* Private imports from verite.dll used by redline.dll. */
+void *__cdecl openrredline_display_extension(const char *name);
 v_surface *__cdecl openrredline_surface(v_buffer_group group);
 v_buffer_group __cdecl openrredline_resolve_address(v_handle handle, v_foreignAddress address,
                                                  unsigned *index, unsigned *offset);
+v_buffer_group __cdecl openrredline_resolve_texture(v_handle handle, v_foreignAddress address, unsigned *index);
 v_error __cdecl openrredline_record(v_cmdbuffer *list, const struct rr_command *command);
 v_error __cdecl openrredline_record_triangles(v_cmdbuffer *list, unsigned type, unsigned count,
                                              const void *verts, int fan);

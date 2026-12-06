@@ -67,3 +67,5 @@ EXPORTS
     openrredline_resolve_address @260
     openrredline_record_lines @261
     openrredline_record_pair @262
+    openrredline_display_extension @263
+    openrredline_resolve_texture @264
