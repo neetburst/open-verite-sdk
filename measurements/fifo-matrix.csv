@@ -1,0 +1,11 @@
+environment,board_profile,transport,pixels_per_check,individual_stages,mixed_burst_words,guard_bytes_checked,result
+OpenSpeedy3D FreeDOS,Software,Host-pointer FIFO,512,6,75,no,pass
+OpenSpeedy3D FreeDOS,Software,Registered split-descriptor DMA,512,6,75,no,pass
+OpenRRedline Windows,Software,Raw command words,512,6,75,no,pass
+OpenRRedline Windows,Software,Split DMA-list payloads,512,6,75,no,pass
+OpenRRedline Windows 95 OSR2,Software,Raw command words,512,6,75,no,pass
+OpenRRedline Windows 95 OSR2,Software,Split DMA-list payloads,512,6,75,no,pass
+Standalone RVUX,V1000,PIO,512,6,75,yes,pass
+Standalone RVUX,V1000,PCI bus-master DMA,512,6,75,yes,pass
+Standalone RVUX,V2200,PIO,512,6,75,yes,pass
+Standalone RVUX,V2200,PCI bus-master DMA,512,6,75,yes,pass

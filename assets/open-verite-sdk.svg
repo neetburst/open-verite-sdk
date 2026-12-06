@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="216" height="74" viewBox="0 0 216 74" role="img" aria-labelledby="title">
+  <title id="title">Open Vérité SDK</title>
+  <g fill="#282828">
+    <circle cx="7" cy="13" r="1.2"/><circle cx="7" cy="23" r="1.2"/>
+    <circle cx="7" cy="33" r="1.2"/><circle cx="7" cy="43" r="1.2"/>
+    <circle cx="7" cy="53" r="1.2"/><circle cx="7" cy="63" r="1.2"/>
+    <text x="20" y="40" font-family="Times New Roman, serif" font-size="40">Vérité</text>
+    <text x="22" y="61" font-family="Arial, sans-serif" font-size="17" font-weight="bold">OPEN SDK</text>
+  </g>
+</svg>
